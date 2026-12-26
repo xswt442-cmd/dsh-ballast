@@ -3,6 +3,19 @@
 Release notes are generated from the matching version section; newest first.
 For Chinese, see [CHANGELOG.md](CHANGELOG.md).
 
+## 0.6.0 - 2026-12-27
+
+### Changed
+
+- Raise the minimum supported DSH version to `0.3.0-rc.1`; browser requests now use `Connection.admit`.
+- Read live projections through `getProjections(session, keys)` and stored projections through `getProjectionsFromCache(header, keys)`. The panel labels values as Live, Cache, Remeasured, or Unavailable.
+- Restore stored sessions from an isolated `ArraySessionData` through `Session.fromData`, then pass the Session to the same `ctx.tokenMeter.measure()`. Historical logs do not enter the Session Store or write storage.
+
+### Maintenance
+
+- The compatibility matrix covers `0.3.0-rc.1` and `0.3.0-rc.5`, with one real host run on Windows and one on Linux for each version.
+- Raise `dsh-mini-utility-dock` to `0.8.2` and re-sync all shared fragments. The launcher follows DSH 0.3 sidebar drawer and collapsed layouts and supports keyboard navigation in its menu.
+
 ## 0.5.0 - 2026-10-19
 
 ### Added

@@ -3,6 +3,19 @@
 Release notes 由对应版本段生成；最新版本在前。
 英文版见 [CHANGELOG.en.md](CHANGELOG.en.md)。
 
+## 0.6.0 - 2026-12-27
+
+### 变更
+
+- 最低支持版本提高到 DSH `0.3.0-rc.1`；浏览器请求通过 `Connection.admit` 校验。
+- 活跃会话投影由 `getProjections(session, keys)` 读取，已存储行投影由 `getProjectionsFromCache(header, keys)` 读取；面板将数值标为实时、缓存、重新计量或不可用。
+- 已存储会话在隔离的 `ArraySessionData` 上通过 `Session.fromData` 恢复，再交给同一个 `ctx.tokenMeter.measure()`。历史日志不进入会话 Store，也不写入存储。
+
+### 维护
+
+- 兼容矩阵覆盖 `0.3.0-rc.1` 与 `0.3.0-rc.5`，在 Windows 和 Linux 各验证一次真实宿主。
+- `dsh-mini-utility-dock` 升至 `0.8.2` 并同步全部共享片段；启动器适配 DSH 0.3 的侧边栏抽屉与折叠布局，并补齐菜单键盘导航。
+
 ## 0.5.0 - 2026-10-19
 
 ### 新增

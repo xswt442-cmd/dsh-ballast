@@ -32,7 +32,7 @@ const LOAD_COLD_MEASURE_SRC = region(PANEL_SRC, 'const measureColdRow =', 'const
 const REFRESH_SRC = region(PANEL_SRC, 'const refresh =', 'React.useEffect(')
 
 const HELPERS = ['fmt', 'fmtSigned', 'typeLabel', 'rowText', 'textHint',
-  'timeLabel', 'baselineLabel', 'shadowBadge',
+  'timeLabel', 'baselineLabel', 'shadowBadge', 'sourceBadge',
   'barWidth', 'sharePct', 'shareLabel', 'unpricedNote', 'snapshotAge',
   'releaseLoading', 'factSummary', 'sizeLabel', 'coldPressure']
 
@@ -121,6 +121,16 @@ test('the shadow-price badge matches what the host actually omitted', () => {
   assert.ok(!partial.title.includes('此 DSH 宿主不提供'), 'partial must not claim the host lacks shadow pricing')
 })
 
+test('the source badge names only known data origins', () => {
+  assert.equal(view.sourceBadge('live').label, '实时')
+  assert.equal(view.sourceBadge('cache').label, '缓存')
+  assert.equal(view.sourceBadge('remeasure').label, '重新计量')
+  assert.equal(view.sourceBadge('unavailable').label, '不可用')
+  assert.match(view.sourceBadge('cache').title, /投影缓存/)
+  assert.equal(view.sourceBadge('future'), null)
+  assert.equal(view.sourceBadge(null), null)
+})
+
 test('an unpriced row gets no bar, and the smallest priced row stays visible', () => {
   assert.equal(view.barWidth({ tokens: 1000 }, 1000), '100%')
   assert.equal(view.barWidth({ tokens: 1 }, 1000), '2%')
@@ -207,7 +217,11 @@ test('the panel calls every helper instead of formatting inline', () => {
     'unpricedNote(measurement)',
     'snapshotAge(state.receivedAt, Date.now())',
     'sizeLabel(entry.sizeBytes)',
-    'coldPressure(entry)'
+    'coldPressure(entry)',
+    'sourceTag(state.source)',
+    'sourceTag(host.source)',
+    'sourceTag(pressureSource)',
+    'sourceTag(measured.source)'
   ]
   for (const call of calls) {
     assert.ok(PANEL_SRC.includes(call), `panel does not call ${call}`)
@@ -247,7 +261,8 @@ test('the panel surfaces the stored half of the host view', () => {
   // 已存储会话没有活跃 Agent，活跃行的字段对它都不存在：面板必须读取
   // 持久化快照，并且必须在活跃扫描仍在运行时也渲染存储部分。
   for (const field of ['state.cold', 'state.coldLoading', 'state.coldStoredAvailable',
-    'entry.sizeBytes', 'entry.eventCount', 'coldPressure(entry)']) {
+    'entry.sizeBytes', 'entry.eventCount', 'coldPressure(entry)', 'entry.projectionSource',
+    'measured.projectionSource', 'coldPressure(measured)']) {
     assert.ok(PANEL_SRC.includes(field), `panel never reads ${field}`)
   }
   assert.match(PANEL_SRC, /loadHostView/, 'the host view reads both halves')

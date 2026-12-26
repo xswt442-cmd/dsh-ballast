@@ -1,19 +1,14 @@
 // 已存储会话的真实计量。
 //
 // 已存储行默认只有投影缓存里的数字，而缓存可能停在该会话最后一次写入时。这里
-// 覆盖按需的真实计量：读完整事件日志 → `Session.create` 造游离 Session → 同一个
-// `ctx.tokenMeter.measure()` → 同一个 `shapeMeasurement`，所以口径与活跃会话
-// 完全一致，没有另一套估算。
-//
-// `SessionClass` 由调用方注入，与宿主服务走同一条注入路径：插件在宿主进程里
-// 动态载入宿主自己装载的那一份，所以这里载入的也是同一份。测试因此跑的是宿主
-// 真实的校验、真实的定价与真实的抛错，而不是本文件里的替身。
+// 覆盖按需的真实计量：读完整事件日志 → `ArraySessionData` 接管内存副本 →
+// `Session.fromData` 造隔离 Session → 同一个 `ctx.tokenMeter.measure()` 与
+// `getProjections()`，所以口径与活跃会话完全一致，没有另一套估算。
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
 
 import { createMeterBridge } from '../lib/meter.js'
-import { Session as SessionClass } from '@deepseek-ai/dsh-session'
 
 // ---- 注入围栏 ------------------------------------------------------------
 
@@ -114,14 +109,21 @@ function realPricingMeter() {
 }
 
 /** 一个没有活跃会话、只有存储快照的宿主。 */
-function storedHost({ readSession, meter = realPricingMeter(), withQuery = true } = {}) {
+function storedHost({ readSession, meter = realPricingMeter(), withQuery = true, withData = true, projectionRegistry } = {}) {
   const services = {
     tokenMeter: meter,
-    sessions: { list: () => [], get: () => undefined },
+    sessions: { list: () => [], get: () => undefined, messageProjections: [] },
     sessionPersistence: {
       list: async () => [{ header: HEADER, sizeBytes: 4096, eventCount: 3, revision: 3 }]
     }
   }
+  if (withData) {
+    services.sessionData = {
+      getState: () => undefined,
+      getStates: () => ({ asOfSeq: -1, states: {}, meta: {} })
+    }
+  }
+  if (projectionRegistry !== undefined) services.sessionProjections = projectionRegistry
   if (withQuery) {
     services.sessionQuery = {
       // 真实的查询服务按请求的 id 回答，所以头部跟着 id 走。
@@ -132,7 +134,7 @@ function storedHost({ readSession, meter = realPricingMeter(), withQuery = true 
   return makeFenceCtx(services)
 }
 
-const bridgeFor = (ctx) => createMeterBridge(ctx, { SessionClass })
+const bridgeFor = (ctx) => createMeterBridge(ctx)
 
 // ---- 能力判定 ------------------------------------------------------------
 
@@ -147,10 +149,10 @@ test('a host without the query service offers no stored metering, without an err
   assert.equal(cold.sessions.length, 1)
 })
 
-test('a host whose Session implementation cannot be loaded offers no entry either', async () => {
-  // 动态 import 失败是一种宿主形状：能力判定降级为不可用，不把它报告成一次
-  // 失败的计量，面板据此不渲染入口。
-  const bridge = createMeterBridge(storedHost(), { SessionClass: 'not-a-class' })
+test('a host without sessionData offers no stored metering', async () => {
+  // 隔离的数组数据必须绑定宿主 sessionData；缺少它时降级为不可用，而不是
+  // 在计量端点里抛错。
+  const bridge = createMeterBridge(storedHost({ withData: false }))
   assert.equal(await bridge.coldMeasureAvailability(), 'unavailable')
   assert.deepEqual(await bridge.coldMeasure(['stored-1']), { ok: false, code: 'unavailable' })
 })
@@ -173,6 +175,8 @@ test('a stored session is measured from its complete log', async () => {
   assert.equal(result.ok, true)
   assert.equal(result.failedCount, 0)
   const [entry] = result.sessions
+  assert.equal(entry.source, 'remeasure')
+  assert.equal(entry.projectionSource, 'unavailable')
   const { measurement } = entry
 
   // 逐条归因来自完整日志：两条 surface 消息各自一行，附上事件类型与摘要。
@@ -182,6 +186,58 @@ test('a stored session is measured from its complete log', async () => {
   // 数字是折算出来的，不是缓存里那份可能过期的投影。
   assert.ok(measurement.surfaceTokens > 0)
   assert.equal(measurement.surfaceTokens, measurement.totalTokens)
+})
+
+test('the source snapshot stays untouched while the isolated in-memory data restores it', async () => {
+  const snapshot = snapshotOf('stored-1')
+  const bridge = bridgeFor(storedHost({ readSession: async () => snapshot }))
+  const result = await bridge.coldMeasure(['stored-1'])
+  assert.equal(result.ok, true)
+  assert.equal(snapshot.events.length, 3, 'the query snapshot is not extended with a restore marker')
+  assert.equal(result.sessions[0].measurement.eventCount, 4,
+    'the isolated restored Session reports its own log length')
+})
+
+test('cold measurement reads projections through getProjections on the isolated Session', async () => {
+  const projectionValues = {
+    tokenUsage: { uncachedInputTokens: 100, outputTokens: 20, cacheReadTokens: 300, cacheWriteTokens: 40 },
+    contextPressure: { pressureTokens: 400, projectedTokens: 455, contextWindow: 128000 },
+    contextBreakdown: { systemTokens: 10, toolsTokens: 50, messageTokens: 320 }
+  }
+  // 绑定数据服务后，投影注册表会从 Session 的 readonlyView().getState(key)
+  // 读取状态；这里直接驱动这一条绑定链，确保没有使用活会话或缓存。
+  const sessionData = {
+    getState(view, key) {
+      assert.equal(view.header.id, 'stored-1')
+      return { value: projectionValues[key], meta: { seq: 3, stateVersion: 1, registered: true, error: false } }
+    },
+    getStates: () => { throw new Error('per-key getState should be used') }
+  }
+  const bridge = createMeterBridge(makeFenceCtx({
+    tokenMeter: realPricingMeter(),
+    sessions: { list: () => [], get: () => undefined, messageProjections: [] },
+    sessionPersistence: { list: async () => [{ header: HEADER, sizeBytes: 4096, eventCount: 3, revision: 3 }] },
+    sessionData,
+    sessionQuery: {
+      readSession: async (id) => snapshotOf(id),
+      readTitleSnapshots: async () => []
+    },
+    sessionProjections: {
+      getProjections(subject, keys) {
+        assert.equal(subject.header.id, 'stored-1')
+        assert.deepEqual(keys, ['tokenUsage', 'contextPressure', 'contextBreakdown'])
+        const view = subject.readonlyView()
+        return { values: Object.fromEntries(keys.map((key) => [key, view.getState(key).value])) }
+      },
+      getProjectionsFromCache: () => { throw new Error('cold measurement must not read the cache') }
+    }
+  }))
+  const result = await bridge.coldMeasure(['stored-1'])
+  assert.equal(result.ok, true)
+  assert.equal(result.failedCount, 0)
+  assert.equal(result.sessions[0].source, 'remeasure')
+  assert.equal(result.sessions[0].projectionSource, 'remeasure')
+  assert.deepEqual(result.sessions[0].projections, projectionValues)
 })
 
 test('the stored measurement uses the same shaping as a live session', async () => {

@@ -6,7 +6,7 @@
 [![DSH](https://img.shields.io/static/v1?label=DSH&message=plugin&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![npm](https://img.shields.io/npm/v/dsh-ballast?label=npm&color=4d6bfe)](https://www.npmjs.com/package/dsh-ballast)
 [![release](https://img.shields.io/github/v/release/xswt442-cmd/dsh-ballast?label=release&color=16a3a3)](https://github.com/xswt442-cmd/dsh-ballast/releases)
-[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.2.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
+[![DSH](https://img.shields.io/static/v1?label=DSH&message=%3E%3D0.3.0-rc.1&color=4D6BFE)](https://github.com/deepseek-ai/deepseek-harness)
 [![node](https://img.shields.io/static/v1?label=node&message=%3E%3D20&color=339933&logo=node.js&logoColor=white)](https://nodejs.org)
 [![downloads](https://img.shields.io/npm/d18m/dsh-ballast?label=downloads&logo=npm&color=cb3837)](https://www.npmjs.com/package/dsh-ballast)
 [![license](https://img.shields.io/badge/license-MIT-22c55e.svg)](./LICENSE)
@@ -22,7 +22,7 @@ DSH Web 上下文窗口归因插件。它按消息条目显示当前 surface 的
 - 显示按消息类型聚合的 token 占比，以及当前 host 上各 live session 中最重的条目。
 - 显示 provider usage、下一次请求的窗口压力，以及 system/tools/messages 的估算构成。估算构成与 provider usage 锚点口径不同，面板不把两者相加。
 - 列出当前 host 的会话：进程内活着的，以及已存储但没有 live agent 的。会话标题缺失时显示工作区目录名与 session ID。
-- 已存储会话可以按需计量：从完整事件日志得到与活跃会话同一口径的占用，而不是只显示投影缓存里可能已过期的数字。
+- 已存储会话可以按需计量：完整事件日志在隔离的内存会话中恢复，并使用与活跃会话同一口径的计量；面板把活跃值、缓存投影与重新计量结果分别标为实时、缓存与重新计量。
 - 面板头部标出应答的宿主进程（PID 与端口），会话计数只统计该进程内的会话。
 - 侧栏每个会话行的悬浮卡片有一行入口，点击后打开该会话的面板。
 - 该行显示插件已取到的该会话占用：surface 总量与最重条目，只取到会话列表时显示日志条数。
@@ -50,8 +50,8 @@ dsh plugin --profile web add github:xswt442-cmd/dsh-ballast
 
 - **当前会话**：按条目查看当前 surface 的占用、类型、时间和摘要。已被 compaction `replace` 折叠的旧 `append` 条目不显示。
 - **跨会话 Top**：按需为当前 host 的每个 live session 计量一次，并按最重条目排序。读取成本随 live session 数量增加，单个会话计量失败不影响其他会话的结果。
-- **没有 live agent 的存档会话**：同一视图按占盘大小列出这些会话，并给出各自投影缓存里的上下文压力。日志条数、字节数与 revision 来自持久化快照，token 数字来自投影缓存，可能停留在该会话最后一次写入时的值，标题则来自一次批量日志读取。
-- 已存储的每一行有一个计量按钮：点击后读取该会话的完整事件日志，按活跃会话的同一口径计量，并显示 surface 总量与条目数。
+- **没有 live agent 的存档会话**：同一视图按占盘大小列出这些会话，并给出投影缓存里的上下文压力，来源标为缓存。日志条数、字节数与 revision 来自持久化快照，token 数字来自投影缓存，可能停留在该会话最后一次写入时的值，标题则来自一次批量日志读取。
+- 已存储的每一行有一个计量按钮：点击后读取该会话的完整事件日志，在隔离的内存会话中按活跃会话的同一口径计量，并显示 surface 总量、条目数与重新计量的投影，来源标为重新计量。
 - 列出会话本身不读日志，只有点击才读盘，成本比列出一行高一个量级。所以由用户逐行触发，一次只测一个会话。
 - 日志损坏时只在它那一行显示为失败，其余行不受影响。
 
@@ -62,29 +62,30 @@ dsh plugin --profile web add github:xswt442-cmd/dsh-ballast
 - 只计量当前 host 的 live session，不读取其他 host 的会话；已结束会话只读持久化快照、投影缓存与一次批量标题读取。
 - 所有操作只读，不写状态、不删除消息，也不触发 compaction。
 - 不提供预算、费用表、压缩预测与正文导出。
-- 受支持的全部 DSH 版本（`>=0.2.0-rc.1`）的 API 复用 Connection 的 Host/Origin 校验与浏览器签名 cookie。
+- 受支持的全部 DSH 版本（`>=0.3.0-rc.1`）的 API 通过 `Connection.admit` 复用 Host/Origin 校验与浏览器签名 cookie。
 - 缺少或错误的浏览器认证返回 `401/403`。
 - 未挂载 Connection 的宿主回退到本地守卫，按 TCP 对端、Fetch Metadata、`Origin` 和 loopback `Host` 判定。
 - 本地守卫模式下，能连接 DSH Web 端口的本机进程在信任边界内。
 - token meter 未注入、会话已结束或单次计量失败时返回明确错误。已结束会话不在 `measure` 的范围内，由 `cold` 列出。
-- 已存储会话的真实计量需要 `ctx.sessionQuery` 与宿主进程内可解析的 `@deepseek-ai/dsh-session`。两者任一缺席时该行不出现计量入口，其余功能不受影响。
+- 已存储会话的真实计量需要 `ctx.sessionQuery`、`ctx.sessionData`，以及宿主提供的 `Session` 与 `ArraySessionData` 实现。任一缺席时该行不出现计量入口，其余功能不受影响。
 - 已存储会话的计量按顺序一次一个会话，读完立即释放该会话的日志。单次请求最多计量 20 个会话。
 - host 缺少 heuristic 影子价时不显示价差，基础计量仍然提供。
-- 日志长度与继承前缀取 `Session.seq` 与 `Session.inheritedEventCount`；按 seq 取事件内容与批量标题走 `ctx.sessionQuery`（`readSession` / `readTitleSnapshots`）。两者都缺席时回落到旧 host 的 `.events` 数组。
-- 已废弃的 `Session.eventAt()`、`Session.snapshotEvents()` 与 `Session.ownEvents()` 不被调用。
+- 日志长度与继承前缀取 `Session.seq` 与 `Session.inheritedEventCount`；事件内容与批量标题走 `ctx.sessionQuery`（`readSession` / `readTitleSnapshots`）。活跃投影与隔离内存会话走 `ctx.sessionProjections.getProjections(subject, keys)`，已存储行的投影走 `ctx.sessionProjections.getProjectionsFromCache(header, keys)`。
+- 隔离 Session 由 `Session.fromData` 从 `ArraySessionData` 的内存副本构造，不进入 `ctx.sessions`，也不写入持久化日志。
+- 插件代码不调用已废弃的 `Session.eventAt()`、`Session.snapshotEvents()` 与 `Session.ownEvents()`。
 
 ## 平台与兼容性
 
 | 项目 | 要求 |
 | --- | --- |
-| DSH | `>=0.2.0-rc.1` |
+| DSH | `>=0.3.0-rc.1` |
 | Node.js | `>=20` |
 
-DSH Desktop 是同一 Web 应用的 Electron 外壳，使用同一 `webServer`、客户端席位与 launcher，数据目录同为 `DSH_HOME`；本插件在 Desktop 上与 `dsh web` 行为一致。兼容矩阵固定验证 `0.2.0-rc.1` 与 `0.2.2-rc.1`：每个版本在 Windows 与 Linux 各启动一次真实宿主。
+DSH Desktop 是同一 Web 应用的 Electron 外壳，使用同一 `webServer`、客户端席位与 launcher，数据目录同为 `DSH_HOME`；本插件在 Desktop 上与 `dsh web` 行为一致。兼容矩阵固定验证 `0.3.0-rc.1` 与 `0.3.0-rc.5`：每个版本在 Windows 与 Linux 各启动一次真实宿主。
 
-受支持范围从 `0.2.0-rc.1` 起。`0.2.0-rc.1` 之前的宿主行为仍由单元测试覆盖，真实启动验证只覆盖声明支持的两条线。
+受支持范围从 `0.3.0-rc.1` 起；`0.2` 及更早版本不在声明支持范围内。
 
-RC1 的 `seq`、`inheritedEventCount`、`events` 均受支持：有 `ctx.sessionQuery` 时按 seq 取事件内容，没有时用旧的 `.events` 数组。projection 缺失时不显示 provider usage 与构成估算，逐条 token 计量仍然提供。`contextPressure` 缺少 `contextWindow` 时留空，不从别处推断。
+`0.3.0-rc.1` 与 `0.3.0-rc.5` 使用同一套 Session 数据、投影读取与 `Connection.admit` 接口。projection 缺失时不显示 provider usage 与构成估算，逐条 token 计量仍然提供。`contextPressure` 缺少 `contextWindow` 时留空，不从别处推断。
 
 ## 开发
 

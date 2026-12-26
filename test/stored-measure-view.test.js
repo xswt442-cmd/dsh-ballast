@@ -104,6 +104,43 @@ test('clicking measure reads that one session and shows its surface total', asyn
   assert.match(textOf(tree), /surface 4,321 · 7 items/)
 })
 
+test('stored values are labelled as cached before measurement and remeasured afterwards', async () => {
+  const client = bootClient({
+    server: storedHost({
+      coldSessions: [{
+        sessionId: 'old-1', title: 'Alpha', sizeBytes: 4096, eventCount: 30, revision: 30,
+        projectionSource: 'cache',
+        projections: { contextPressure: { pressureTokens: 120, contextWindow: 1000 } }
+      }],
+      coldMeasure: () => ({
+        ok: true,
+        sessions: [{
+          sessionId: 'old-1',
+          source: 'remeasure',
+          projectionSource: 'remeasure',
+          measurement: { surfaceTokens: 4321, nodeCount: 7 },
+          projections: { contextPressure: { pressureTokens: 240, contextWindow: 1000 } }
+        }],
+        failedCount: 0,
+        failures: []
+      })
+    })
+  })
+  const panel = await openHostView(client)
+  const cached = textOf(storedRows(panel())[0])
+  assert.match(cached, /Next request 120 \/ 1,000 \(12\.0%\)/)
+  assert.match(cached, /Cache/)
+
+  measureButtons(panel())[0].props.onClick()
+  await settle()
+
+  const remeasured = textOf(storedRows(panel())[0])
+  assert.match(remeasured, /surface 4,321 · 7 items/)
+  assert.match(remeasured, /Remeasured/)
+  assert.match(remeasured, /Next request 240 \/ 1,000 \(24\.0%\)/)
+  assert.doesNotMatch(remeasured, /Cache/)
+})
+
 test('a measured row drops its action, so a session is never read twice', async () => {
   const client = bootClient({ server: storedHost() })
   const panel = await openHostView(client)

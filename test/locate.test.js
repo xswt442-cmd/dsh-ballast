@@ -184,7 +184,10 @@ test('an event with no locatable identity carries none at all', () => {
 })
 
 test('a row whose event is missing carries no chat identity', () => {
-  const out = shapeMeasurement({ nodes: [{ seq: 99, tokens: 5, heuristicTokens: 5 }] }, { id: 'x' })
+  const out = shapeMeasurement(
+    { nodes: [{ seq: 99, tokens: 5, heuristicTokens: 5 }] },
+    { id: 'x', seq: 1, inheritedEventCount: 0 }
+  )
   assert.equal(out.rows[0].type, null)
   assert.equal(out.rows[0].chat, null, 'an unreadable event cannot claim a chat entry')
 })

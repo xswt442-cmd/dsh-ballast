@@ -24,18 +24,17 @@ const measurement = {
   ]
 }
 
-// session.events 按 seq 索引（token-meter 读取 session.events[seq]）。
-const session = {
-  events: [
-    { type: 'user/message', seq: 0, time: 1000 },
-    { type: 'assistant/message', seq: 1, time: 2000 },
-    { type: 'boundary', seq: 2, time: 2100 },
-    { type: 'tool/result', seq: 3, time: 3000 }
-  ]
-}
+const SESSION_EVENTS = [
+  { type: 'user/message', seq: 0, time: 1000 },
+  { type: 'assistant/message', seq: 1, time: 2000 },
+  { type: 'boundary', seq: 2, time: 2100 },
+  { type: 'tool/result', seq: 3, time: 3000 }
+]
+const log = { events: SESSION_EVENTS }
+const session = { id: 'session-1', header: { cwd: 'C:\\work\\demo-project' }, seq: 4, inheritedEventCount: 0 }
 
 test('shapeMeasurement carries the totals verbatim', () => {
-  const out = shapeMeasurement(measurement, session)
+  const out = shapeMeasurement(measurement, session, log)
   assert.equal(out.logRevision, 7)
   assert.equal(out.totalTokens, 620)
   assert.equal(out.surfaceTokens, 620)
@@ -46,22 +45,21 @@ test('shapeMeasurement carries the totals verbatim', () => {
 })
 
 test('rows are sorted heaviest-first (the ballast to drop)', () => {
-  const out = shapeMeasurement(measurement, session)
+  const out = shapeMeasurement(measurement, session, log)
   assert.deepEqual(out.rows.map((r) => r.seq), [3, 1, 0])
   assert.deepEqual(out.rows.map((r) => r.tokens), [400, 55, 12])
 })
 
 test('rows join seq back to the durable event type', () => {
-  const out = shapeMeasurement(measurement, session)
+  const out = shapeMeasurement(measurement, session, log)
   assert.equal(out.rows[0].type, 'tool/result')
   assert.equal(out.rows[1].type, 'assistant/message')
   assert.equal(out.rows[2].type, 'user/message')
 })
 
-test('the meter never calls a deprecated synchronous session reader', () => {
+test('the meter reads seq and the query snapshot without deprecated session methods', () => {
   // core/session 把 eventAt / snapshotEvents / ownEvents 标记为 @deprecated，
-  // 并禁止新调用。拒绝这三者的会话对象是这条规则唯一诚实的夹具，它还必须
-  // 回答面板的所有问题。
+  // 并禁止新调用。拒绝这三者的会话对象仍然足够回答面板的全部问题。
   const events = [
     { type: 'session/title', seq: 0, data: { title: 'RC1 title' } },
     { type: 'user/message', seq: 1, time: '2026-09-04T01:00:00.000Z', data: { text: 'hello' } },
@@ -78,7 +76,7 @@ test('the meter never calls a deprecated synchronous session reader', () => {
     ownEvents: refuse
   }
 
-  assert.deepEqual(resolveSessionTitle({ ...rc1Session, events }), { title: 'RC1 title', titleSource: 'title' })
+  assert.deepEqual(resolveSessionTitle(rc1Session), { title: 'fallback', titleSource: 'cwd' })
   const out = shapeMeasurement({
     ...measurement,
     nodes: [{ seq: 1, tokens: 12, heuristicTokens: 12 }, { seq: 2, tokens: 20, heuristicTokens: 20 }]
@@ -100,7 +98,7 @@ test('lib/meter.js names no deprecated session reader', () => {
 test('rows tolerate missing events (seq beyond the log)', () => {
   const out = shapeMeasurement(
     { ...measurement, nodes: [{ seq: 99, tokens: 5, heuristicTokens: 5 }] },
-    session
+    session, log
   )
   assert.equal(out.rows[0].type, null)
   assert.equal(out.rows[0].time, null)
@@ -111,7 +109,7 @@ test('rows tolerate missing events (seq beyond the log)', () => {
 test('a host without the shadow price reports nulls, never delta === tokens', () => {
   const out = shapeMeasurement(
     { ...measurement, nodes: [{ seq: 0, tokens: 12 }, { seq: 3, tokens: 400 }] },
-    session
+    session, log
   )
   assert.deepEqual(out.rows.map((r) => r.heuristicTokens), [null, null])
   assert.deepEqual(out.rows.map((r) => r.priceDelta), [null, null])
@@ -123,20 +121,20 @@ test('a host without the shadow price reports nulls, never delta === tokens', ()
 test('a mix of priced and unpriced nodes is partial, not available', () => {
   const out = shapeMeasurement(
     { ...measurement, nodes: [{ seq: 0, tokens: 12, heuristicTokens: 12 }, { seq: 3, tokens: 400 }] },
-    session
+    session, log
   )
   assert.equal(out.shadowPricing, 'partial')
   assert.equal(out.routePricedCount, 0)
 })
 
 test('an empty surface cannot tell the two hosts apart', () => {
-  const out = shapeMeasurement({ ...measurement, nodes: [] }, session)
+  const out = shapeMeasurement({ ...measurement, nodes: [] }, session, log)
   assert.equal(out.shadowPricing, 'unknown')
   assert.equal(out.nodeCount, 0)
 })
 
 test('a host that prices every node is marked available', () => {
-  assert.equal(shapeMeasurement(measurement, session).shadowPricing, 'available')
+  assert.equal(shapeMeasurement(measurement, session, log).shadowPricing, 'available')
 })
 
 // ---- 注入围栏 -----------------------------------------------------------
@@ -178,38 +176,31 @@ function makeFenceCtx(services, { defer = false } = {}) {
   return ctx
 }
 
+const LIVE_EVENTS = [
+  {
+    type: 'user/message', seq: 0, time: 1000, surfaceOp: 'append',
+    data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我修一下 CI' }] }
+  },
+  { type: 'tool/call', seq: 1, time: 1100, data: { callId: 'c1', name: 'bash' } },
+  {
+    type: 'tool/result', seq: 2, time: 1200, surfaceOp: 'append',
+    data: { turn: 1, step: 1, message: { role: 'user', content: [{ type: 'tool-result', toolCallId: 'c1', content: [{ type: 'text', text: 'exit 0' }] }] } }
+  }
+]
+
 const liveSession = {
   id: 'session-1',
   header: { cwd: 'C:\\work\\demo-project' },
-  events: [
-    {
-      type: 'user/message', seq: 0, time: 1000, surfaceOp: 'append',
-      data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '帮我修一下 CI' }] }
-    },
-    { type: 'tool/call', seq: 1, time: 1100, data: { callId: 'c1', name: 'bash' } },
-    {
-      type: 'tool/result', seq: 2, time: 1200, surfaceOp: 'append',
-      data: { turn: 1, step: 1, message: { role: 'user', content: [{ type: 'tool-result', toolCallId: 'c1', content: [{ type: 'text', text: 'exit 0' }] }] } }
-    }
-  ]
-}
-
-// 一个日志带有 `session/title` 事件的会话，两种标题答案因此不同：日志说
-// 'log title'，cwd 目录名会说 'demo-project'。两者一致的夹具区分不了这两条
-// 路径。
-const titledSession = {
-  ...liveSession,
-  events: [
-    ...liveSession.events,
-    { type: 'session/title', seq: 3, time: 1300, data: { title: 'log title' } }
-  ]
+  seq: 3,
+  inheritedEventCount: 0
 }
 
 const fenceServices = {
   tokenMeter: { measure: () => measurement },
   sessions: {
     list: () => [liveSession],
-    get: (id) => (id === liveSession.id ? liveSession : undefined)
+    get: (id) => (id === liveSession.id ? liveSession : undefined),
+    messageProjections: []
   }
 }
 
@@ -281,7 +272,10 @@ test('availability stays unavailable until the injected services arrive', async 
 })
 
 test('a session the store does not know is an honest no_live_session', async () => {
-  const ctx = makeFenceCtx({ tokenMeter: { measure: () => measurement }, sessions: { list: () => [], get: () => undefined } })
+  const ctx = makeFenceCtx({
+    tokenMeter: { measure: () => measurement },
+    sessions: { list: () => [], get: () => undefined, messageProjections: [] }
+  })
   assert.deepEqual(await createMeterBridge(ctx).measure('gone'), { ok: false, code: 'no_live_session' })
 })
 
@@ -311,7 +305,7 @@ test('a title the query answers with is preferred over the cwd fallback', async 
   const titled = { ...liveSession }
   const ctx = makeFenceCtx({
     tokenMeter: { measure: () => measurement },
-    sessions: { list: () => [titled], get: (id) => (id === titled.id ? titled : undefined) },
+    sessions: { list: () => [titled], get: (id) => (id === titled.id ? titled : undefined), messageProjections: [] },
     sessionQuery: {
       readSession: async () => null,
       readTitleSnapshots: (ids) => ids.map((id) => ({
@@ -328,43 +322,56 @@ test('a title the query answers with is preferred over the cwd fallback', async 
   assert.equal(list[0].title, 'queried title')
 })
 
-test('a rejected title read leaves the title in the log this process holds', async () => {
-  // 批量读取没有为任何一行作答，所以不能用 cwd 目录名占据标题槽：本进程
-  // 已持有的日志能命名这个会话，否则面板会在本进程余下的时间里失去该标题。
-  const rejected = { ...titledSession }
+test('a rejected title read falls back to the workspace and retries on the next list', async () => {
+  // 批量读取没有为这一行作答时不能把 cwd 名称写进缓存，否则后续刷新不会再
+  // 尝试读取真实标题。每次刷新都应重新询问查询服务，同时仍能显示回退名称。
+  let calls = 0
+  const rejected = { ...liveSession }
   const ctx = makeFenceCtx({
     tokenMeter: { measure: () => measurement },
-    sessions: { list: () => [rejected], get: (id) => (id === rejected.id ? rejected : undefined) },
+    sessions: { list: () => [rejected], get: (id) => (id === rejected.id ? rejected : undefined), messageProjections: [] },
     sessionQuery: {
       readSession: async () => null,
-      readTitleSnapshots: () => [{ status: 'rejected', reason: new Error('search disabled') }]
+      readTitleSnapshots: () => {
+        calls += 1
+        return [{ status: 'rejected', reason: new Error('search disabled') }]
+      }
     }
   })
   const bridge = createMeterBridge(ctx)
   const result = await bridge.measure('session-1')
-  assert.equal(result.title, 'log title')
-  assert.equal(result.titleSource, 'title')
-  // 第二次刷新必须给出同样的答案，而不是缓存下来的回退值。
-  assert.equal((await bridge.listSessions())[0].title, 'log title')
+  assert.equal(result.title, 'demo-project')
+  assert.equal(result.titleSource, 'cwd')
+  assert.equal((await bridge.listSessions())[0].title, 'demo-project')
+  assert.equal(calls, 2, 'a rejected title must not be cached as the fallback')
 })
 
-test('a title read that throws leaves the title in the log this process holds', async () => {
-  const failing = { ...titledSession }
+test('a title read that throws falls back to the workspace', async () => {
+  const failing = { ...liveSession }
   const ctx = makeFenceCtx({
     tokenMeter: { measure: () => measurement },
-    sessions: { list: () => [failing], get: (id) => (id === failing.id ? failing : undefined) },
+    sessions: { list: () => [failing], get: (id) => (id === failing.id ? failing : undefined), messageProjections: [] },
     sessionQuery: {
       readSession: async () => null,
       readTitleSnapshots: () => { throw new Error('query service down') }
     }
   })
   const bridge = createMeterBridge(ctx)
-  const result = await bridge.measure('session-1')
-  assert.equal(result.title, 'log title')
-  assert.equal(result.titleSource, 'title')
+  const errors = []
+  const originalError = console.error
+  console.error = (...args) => errors.push(args.join(' '))
+  let result
+  try {
+    result = await bridge.measure('session-1')
+  } finally {
+    console.error = originalError
+  }
+  assert.equal(result.title, 'demo-project')
+  assert.equal(result.titleSource, 'cwd')
+  assert.ok(errors.some((line) => line.includes('readTitleSnapshots failed')))
 })
 
-test('the bridge exposes optional RC1 projection values without mixing their accounting bases', async () => {
+test('the bridge exposes optional projection values without mixing their accounting bases', async () => {
   const projectionValues = {
     tokenUsage: { uncachedInputTokens: 100, outputTokens: 20, cacheReadTokens: 300, cacheWriteTokens: 40 },
     contextPressure: { pressureTokens: 400, projectedTokens: 455, contextWindow: 128000 },
@@ -373,21 +380,25 @@ test('the bridge exposes optional RC1 projection values without mixing their acc
   const ctx = makeFenceCtx({
     ...fenceServices,
     sessionProjections: {
-      snapshot(target) {
+      getProjections(target, keys) {
         assert.equal(target, liveSession)
+        assert.deepEqual(keys, ['tokenUsage', 'contextPressure', 'contextBreakdown'])
         return { values: projectionValues }
-      }
+      },
+      getProjectionsFromCache() { return undefined }
     }
   })
   const result = await createMeterBridge(ctx).measure('session-1')
   assert.deepEqual(result.projections, projectionValues)
+  assert.equal(result.source, 'live')
+  assert.equal(result.projectionSource, 'live')
 })
 
 test('missing or malformed optional projections degrade to null', () => {
   assert.equal(readProjectionOverview(null, liveSession), null)
-  assert.equal(readProjectionOverview({ snapshot: () => { throw new Error('not mounted') } }, liveSession), null)
+  assert.equal(readProjectionOverview({ getProjections: () => { throw new Error('not mounted') } }, liveSession), null)
   assert.deepEqual(
-    readProjectionOverview({ snapshot: () => ({
+    readProjectionOverview({ getProjections: () => ({
       values: {
         tokenUsage: { uncachedInputTokens: -1 },
         contextPressure: { contextWindow: 0, projectedTokens: 12 },
@@ -396,33 +407,34 @@ test('missing or malformed optional projections degrade to null', () => {
     }) }, liveSession),
     { tokenUsage: null, contextPressure: { projectedTokens: 12 }, contextBreakdown: null }
   )
+  assert.equal(readProjectionOverview({ getProjections: () => ({ values: {}, error: new Error('stopped') }) }, liveSession), null)
 })
 
 test('listSessions is heaviest-first and carries a display title', async () => {
-  const small = { id: 'tiny', header: {}, events: [{ type: 'user/message', seq: 0 }] }
+  const small = { id: 'tiny', header: {}, seq: 1, inheritedEventCount: 0 }
   const ctx = makeFenceCtx({
     tokenMeter: { measure: () => measurement },
-    sessions: { list: () => [small, liveSession], get: () => undefined }
+    sessions: { list: () => [small, liveSession], get: () => undefined, messageProjections: [] }
   })
   assert.deepEqual(await createMeterBridge(ctx).listSessions(), [
-    { sessionId: 'session-1', eventCount: 3, ownEventCount: null, inheritedEventCount: null, title: 'demo-project', titleSource: 'cwd' },
-    { sessionId: 'tiny', eventCount: 1, ownEventCount: null, inheritedEventCount: null, title: 'tiny', titleSource: 'id' }
+    { sessionId: 'session-1', eventCount: 3, ownEventCount: 3, inheritedEventCount: 0, title: 'demo-project', titleSource: 'cwd' },
+    { sessionId: 'tiny', eventCount: 1, ownEventCount: 1, inheritedEventCount: 0, title: 'tiny', titleSource: 'id' }
   ])
 })
 
 test('listSessions tolerates a session whose event log is not initialized yet', async () => {
-  const pending = { id: 'pending', header: {} }
+  const pending = { id: 'pending', header: {}, seq: 0, inheritedEventCount: 0 }
   const ctx = makeFenceCtx({
     tokenMeter: { measure: () => measurement },
-    sessions: { list: () => [pending], get: () => pending }
+    sessions: { list: () => [pending], get: () => pending, messageProjections: [] }
   })
   assert.deepEqual(await createMeterBridge(ctx).listSessions(), [
-    { sessionId: 'pending', eventCount: 0, ownEventCount: null, inheritedEventCount: null, title: 'pending', titleSource: 'id' }
+    { sessionId: 'pending', eventCount: 0, ownEventCount: 0, inheritedEventCount: 0, title: 'pending', titleSource: 'id' }
   ])
 })
 
 test('shapeMeasurement tolerates an uninitialized event log', () => {
-  const out = shapeMeasurement({ ...measurement, nodes: [] }, { id: 'pending' })
+  const out = shapeMeasurement({ ...measurement, nodes: [] }, { id: 'pending', seq: 0, inheritedEventCount: 0 })
   assert.equal(out.eventCount, 0)
   assert.deepEqual(out.rows, [])
 })
@@ -435,7 +447,7 @@ test('rows expose the route-vs-heuristic spread', () => {
       { seq: 0, tokens: 12, heuristicTokens: 12 },
       { seq: 3, tokens: 400, heuristicTokens: 361 }
     ]
-  }, session)
+  }, session, log)
   assert.deepEqual(out.rows.map((r) => r.priceDelta), [39, 0])
   assert.deepEqual(out.rows.map((r) => r.routePriced), [true, false])
   assert.equal(out.routePricedCount, 1)
@@ -444,7 +456,8 @@ test('rows expose the route-vs-heuristic spread', () => {
 test('rows carry a preview and the surfaceOp kind', () => {
   const out = shapeMeasurement(
     { ...measurement, nodes: [{ seq: 2, tokens: 90, heuristicTokens: 90 }] },
-    { events: liveSession.events }
+    liveSession,
+    { events: LIVE_EVENTS }
   )
   const toolRow = out.rows[0]
   assert.equal(toolRow.type, 'tool/result')
@@ -455,31 +468,19 @@ test('rows carry a preview and the surfaceOp kind', () => {
 test('a compaction replace is distinguishable from an append', () => {
   const out = shapeMeasurement(
     { ...measurement, nodes: [{ seq: 0, tokens: 5, heuristicTokens: 5 }] },
+    { id: 'compacted', header: {}, seq: 1, inheritedEventCount: 0 },
     { events: [{ type: 'user/message', seq: 0, time: 1, surfaceOp: { op: 'replace', start: 0, end: 4 }, data: { content: [] } }] }
   )
   assert.equal(out.rows[0].surfaceOp, 'replace')
 })
 
 // ---- 标题 --------------------------------------------------------------
-test('the last durable session/title event wins', () => {
-  const titled = {
-    id: 'session-9',
-    header: { cwd: '/home/dev/another-app' },
-    events: [
-      { type: 'session/title', seq: 4, data: { title: '第一版标题' } },
-      { type: 'user/message', seq: 5 },
-      { type: 'session/title', seq: 6, data: { title: '重命名后的标题' } }
-    ]
-  }
-  assert.deepEqual(resolveSessionTitle(titled), { title: '重命名后的标题', titleSource: 'title' })
-})
-
-test('a blank or missing title falls through to the workspace, then the id', () => {
+test('a missing query title falls through to the workspace, then the id', () => {
   assert.deepEqual(
-    resolveSessionTitle({ id: 's', header: { cwd: '/home/dev/another-app' }, events: [{ type: 'session/title', data: { title: '   ' } }] }),
+    resolveSessionTitle({ id: 's', header: { cwd: '/home/dev/another-app' } }),
     { title: 'another-app', titleSource: 'cwd' }
   )
-  assert.deepEqual(resolveSessionTitle({ id: 's', header: {}, events: [] }), { title: 's', titleSource: 'id' })
+  assert.deepEqual(resolveSessionTitle({ id: 's', header: {} }), { title: 's', titleSource: 'id' })
   assert.deepEqual(resolveSessionTitle(undefined), { title: '', titleSource: 'id' })
 })
 
@@ -493,30 +494,30 @@ test('workspaceBasename handles both separators and refuses to label a root', ()
 })
 
 // ---- 派生缓存 ----------------------------------------------------------
-test('a title scan is skipped at an unchanged log revision and redone when it grows', () => {
-  const events = [
-    { type: 'session/title', seq: 0, data: { title: 'qa' } },
-    { type: 'user/message', seq: 1 }
-  ]
-  let indexReads = 0
-  const counted = new Proxy(events, {
-    get(target, prop) {
-      if (typeof prop === 'string' && /^\d+$/.test(prop)) indexReads += 1
-      return target[prop]
+test('a queried title is reused at the same revision and refetched when the log grows', async () => {
+  let reads = 0
+  const session = { id: 'session-memo', header: { cwd: '/home/dev/app' }, seq: 2, inheritedEventCount: 0 }
+  const ctx = makeFenceCtx({
+    tokenMeter: { measure: () => measurement },
+    sessions: { list: () => [session], get: () => session, messageProjections: [] },
+    sessionQuery: {
+      readSession: async () => null,
+      readTitleSnapshots: async (ids) => {
+        reads += 1
+        return ids.map((id) => ({ status: 'fulfilled', value: { session: { id }, title: { title: 'qa' } } }))
+      }
     }
   })
-  const session = { id: 'session-memo', header: { cwd: '/home/dev/app' }, events: counted }
+  const bridge = createMeterBridge(ctx)
 
-  assert.deepEqual(resolveSessionTitle(session), { title: 'qa', titleSource: 'title' })
-  const afterFirst = indexReads
-  assert.ok(afterFirst > 0, 'the first call has to walk the log')
+  assert.equal((await bridge.listSessions())[0].title, 'qa')
+  assert.equal(reads, 1)
+  assert.equal((await bridge.listSessions())[0].title, 'qa')
+  assert.equal(reads, 1, 'the same revision must reuse the queried title')
 
-  assert.deepEqual(resolveSessionTitle(session), { title: 'qa', titleSource: 'title' })
-  assert.equal(indexReads, afterFirst, 'the same revision must not rescan the log')
-
-  events.push({ type: 'user/message', seq: 2 })
-  resolveSessionTitle(session)
-  assert.ok(indexReads > afterFirst, 'a longer log is a new revision and must rescan')
+  session.seq += 1
+  assert.equal((await bridge.listSessions())[0].title, 'qa')
+  assert.equal(reads, 2, 'a longer log is a new revision')
 })
 
 // ---- 按类型聚合 --------------------------------------------------------
@@ -541,14 +542,24 @@ test('an empty aggregate reports nothing instead of dividing by zero', () => {
   assert.deepEqual(summarizeTypes([]), { total: 0, types: [] })
 })
 
-test('two derivations over one session do not overwrite each other', () => {
-  // 每个会话只有一个缓存槽位时，取工具名映射会拿到缓存的标题，静默丢掉
-  // `[bash]` 前缀。
-  const session = { id: 'session-memo', header: { cwd: '/home/dev/app' }, events: liveSession.events }
-  assert.ok(resolveSessionTitle(session).title)
+test('two derivations over one session do not overwrite each other', async () => {
+  // 每个会话的标题与工具名映射分开缓存；更新其中一项不能拿走另一项。
+  const session = { id: 'session-memo', header: { cwd: '/home/dev/app' }, seq: 3, inheritedEventCount: 0 }
+  const ctx = makeFenceCtx({
+    tokenMeter: { measure: () => measurement },
+    sessions: { list: () => [session], get: () => session, messageProjections: [] },
+    sessionQuery: {
+      readSession: async () => null,
+      readTitleSnapshots: async (ids) => ids.map((id) => ({ status: 'fulfilled', value: { session: { id }, title: { title: 'qa' } } }))
+    }
+  })
+  const bridge = createMeterBridge(ctx)
+  assert.equal((await bridge.listSessions())[0].title, 'qa')
   const out = shapeMeasurement(
     { ...measurement, nodes: [{ seq: 2, tokens: 90, heuristicTokens: 90 }] },
-    session
+    session,
+    { events: LIVE_EVENTS }
   )
   assert.equal(out.rows[0].preview.text, '[bash] exit 0')
+  assert.equal((await bridge.listSessions())[0].title, 'qa')
 })

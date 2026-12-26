@@ -30,15 +30,16 @@ const EVENTS = [
 function fakeSession() {
   return {
     id: 'sess-http-1',
-    events: EVENTS,
-    header: { cwd: 'C:/work/demo-project' }
+    header: { cwd: 'C:/work/demo-project' },
+    seq: EVENTS.length,
+    inheritedEventCount: 0
   }
 }
 
 // 一个日志无法计量的会话：一个损坏日志不能掩盖宿主上的其余会话，而这一点
 // 只有跨会话扫描可能弄错。
 function brokenSession() {
-  return { id: 'sess-broken', events: [{ seq: 0, type: 'user/message', time: 1, data: {} }], header: { cwd: '/tmp/broken' } }
+  return { id: 'sess-broken', header: { cwd: '/tmp/broken' }, seq: 1, inheritedEventCount: 0 }
 }
 
 /**
@@ -54,6 +55,7 @@ async function mount(nodes, { connection, extra, surface = SURFACE } = {}) {
   // connection scope 自己的销毁：触发它，测试就能到达服务重载后的状态——
   // `connection` 又是 null，但宿主已经有过一个。
   const scopeDisposed = []
+  const injected = []
   const ctx = {
     webServer: {
       port: 0,
@@ -62,7 +64,8 @@ async function mount(nodes, { connection, extra, surface = SURFACE } = {}) {
         return () => routes.delete(route.path)
       }
     },
-    inject(_names, cb) {
+    inject(names, cb) {
+      injected.push(...names)
       cb({
         connection,
         on(event, fn) {
@@ -82,7 +85,16 @@ async function mount(nodes, { connection, extra, surface = SURFACE } = {}) {
         },
         sessions: {
           list: () => [session, broken],
-          get: (id) => (id === session.id ? session : id === broken.id ? broken : null)
+          get: (id) => (id === session.id ? session : id === broken.id ? broken : null),
+          messageProjections: []
+        },
+        sessionQuery: {
+          readSession: async (id) => ({
+            session: { version: 4, id, createdAt: 1, cwd: '/work', parentSession: '', isSeeded: false },
+            inheritedEventCount: 0,
+            events: EVENTS
+          }),
+          readTitleSnapshots: async () => []
         },
         // 可选服务，只在需要它们的测试里出现：一个都没挂载的宿主，是活跃
         // 部分必须继续工作的状态。
@@ -121,6 +133,7 @@ async function mount(nodes, { connection, extra, surface = SURFACE } = {}) {
     url: (query = '') => `http://127.0.0.1:${port}/dsh-ballast/api${query}`,
     // 路由对象本身，用于真实 socket 无法构造的一个场景：peer 不在这台机器上。
     route: () => routes.get('/dsh-ballast/api'),
+    injected,
     // 模拟服务像重载一样消失，留下“这个宿主曾经有过 Connection”的闩锁。
     unloadConnection: async () => {
       for (const fn of scopeDisposed) await fn()
@@ -135,7 +148,7 @@ async function mount(nodes, { connection, extra, surface = SURFACE } = {}) {
 
 test('RC1 Connection rejection is final and never falls back to the legacy guard', async (t) => {
   const host = await mount(SURFACE.nodes, {
-    connection: { requestRejection: () => 401 }
+    connection: { admit: () => ({ rejection: 401 }) }
   })
   t.after(() => host.dispose())
 
@@ -146,7 +159,7 @@ test('RC1 Connection rejection is final and never falls back to the legacy guard
 
 test('a Connection that cannot answer is treated as unavailable, not as permission', async (t) => {
   const host = await mount(SURFACE.nodes, {
-    connection: { requestRejection: () => { throw new Error('connection service gone') } }
+    connection: { admit: () => { throw new Error('connection service gone') } }
   })
   t.after(() => host.dispose())
 
@@ -160,7 +173,12 @@ test('a Connection that cannot answer is treated as unavailable, not as permissi
 test('a Connection that returns no rejection admits the request and the route answers 200', async (t) => {
   let calls = 0
   const host = await mount(SURFACE.nodes, {
-    connection: { requestRejection: () => { calls += 1; return undefined } }
+    connection: {
+      admit: () => {
+        calls += 1
+        return { peer: { signal: new AbortController().signal } }
+      }
+    }
   })
   t.after(() => host.dispose())
 
@@ -168,11 +186,13 @@ test('a Connection that returns no rejection admits the request and the route an
   assert.equal(res.status, 200)
   assert.equal(res.body.ok, true)
   assert.equal(calls, 1)
+  assert.ok(host.injected.includes('connection'))
+  assert.ok(host.injected.includes('connection.authentication'))
 })
 
 test('a Connection rejection that is not 401 reads as forbidden', async (t) => {
   const host = await mount(SURFACE.nodes, {
-    connection: { requestRejection: () => 403 }
+    connection: { admit: () => ({ rejection: 403 }) }
   })
   t.after(() => host.dispose())
 
@@ -186,7 +206,7 @@ test('a Connection rejection that is not 401 reads as forbidden', async (t) => {
 // 守卫会向一个浏览器提供会话，而该浏览器的认证正是重载丢掉的东西。
 test('a Connection reload gap answers 503 and never reaches the loopback guard', async (t) => {
   const host = await mount(SURFACE.nodes, {
-    connection: { requestRejection: () => undefined }
+    connection: { admit: () => ({ peer: { signal: new AbortController().signal } }) }
   })
   t.after(() => host.dispose())
 
@@ -470,10 +490,16 @@ test('action=cold lists stored sessions the live half cannot see', async (t) => 
   const host = await mount(SURFACE.nodes, {
     extra: {
       sessionPersistence: { list: async () => stored },
-      sessionProjectionCache: {
-        cachedSnapshot: (header) => header.id === 'old-big'
-          ? { values: { contextPressure: { pressureTokens: 400, contextWindow: 128000 }, tokenUsage: { outputTokens: 20, cacheReadTokens: 300 } } }
-          : { values: { contextPressure: { pressureTokens: 200 } } }
+      sessionProjections: {
+        getProjectionsFromCache(header, keys) {
+          assert.deepEqual(keys, ['tokenUsage', 'contextPressure', 'contextBreakdown'])
+          if (header.id === 'old-big') {
+            return { values: { contextPressure: { pressureTokens: 400, contextWindow: 128000 }, tokenUsage: { uncachedInputTokens: 10, outputTokens: 20, cacheReadTokens: 300, cacheWriteTokens: 0 } } }
+          }
+          if (header.id === 'old-small') return { values: { contextPressure: { pressureTokens: 200 } } }
+          return undefined
+        },
+        getProjections() { throw new Error('live projection read is not expected while listing stored rows') }
       },
       sessionQuery: {
         readSession: async () => null,
@@ -497,11 +523,14 @@ test('action=cold lists stored sessions the live half cannot see', async (t) => 
   assert.equal(big.sizeBytes, 4_000_000)
   assert.equal(big.eventCount, 90)
   assert.deepEqual(big.projections.contextPressure, { pressureTokens: 400, contextWindow: 128000 })
+  assert.equal(big.projectionSource, 'cache')
   // 缓存折算 token 数字，所以已存储行不读日志也能定价；它缺少的分母保持
   // 缺席，不被推断。
   assert.deepEqual(small.projections.contextPressure, { pressureTokens: 200 })
   assert.equal(unpriced.sizeBytes, null)
   assert.equal(unpriced.eventCount, null)
+  assert.equal(unpriced.projections, null)
+  assert.equal(unpriced.projectionSource, 'unavailable')
 })
 
 test('action=cold reports a data directory it could not read instead of an empty one', async (t) => {
@@ -557,6 +586,10 @@ const storedHeader = (id) => ({
 function storedMeasureHost(readSession) {
   return {
     sessionPersistence: { list: async () => [{ header: storedHeader('old-1'), sizeBytes: 2048, eventCount: 2, revision: 2 }] },
+    sessionData: {
+      getState: () => undefined,
+      getStates: () => ({ asOfSeq: -1, states: {}, meta: {} })
+    },
     sessionQuery: {
       readSession: readSession || (async (id) => ({
         session: storedHeader(id), inheritedEventCount: 0, events: STORED_LOG
@@ -589,6 +622,8 @@ test('action=cold-measure prices a stored session from its complete log', async 
   assert.equal(res.body.failedCount, 0)
   const [entry] = res.body.sessions
   assert.equal(entry.sessionId, 'old-1')
+  assert.equal(entry.source, 'remeasure')
+  assert.equal(entry.projectionSource, 'unavailable')
   // 逐条归因来自完整日志：user/message 那一行带着它自己的摘要。
   assert.equal(entry.measurement.rows[0].type, 'user/message')
   assert.equal(entry.measurement.rows[0].preview.text, '看一下窗口占用')

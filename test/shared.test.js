@@ -91,6 +91,34 @@ test('guard fails closed when the peer address is missing', () => {
   }
 })
 
+test('ballastGuard rejects unknown policy keys and preserves its fixed rejection codes', () => {
+  assert.throws(
+    () => ballastGuard({ policy: { misspelled_reason: { code: 'custom', error: 'custom' } } }),
+    /unknown policy key "misspelled_reason"/
+  )
+
+  const guard = ballastGuard({
+    currentPort: () => 3080,
+    policy: {
+      unknown_peer: { code: 'override_peer', error: 'override peer' },
+      non_loopback_host: { code: 'override_host', error: 'override host' },
+      cross_site: { code: 'custom_cross_site', error: 'custom cross-site' }
+    }
+  })
+
+  const peerRes = mockRes()
+  assert.equal(guard({ headers: {} }, peerRes), false)
+  assert.equal(JSON.parse(peerRes.body).code, 'non_loopback_peer')
+
+  const hostRes = mockRes()
+  assert.equal(guard(mockReq({ host: 'rebound.example' }), hostRes), false)
+  assert.equal(JSON.parse(hostRes.body).code, 'non_loopback')
+
+  const crossSiteRes = mockRes()
+  assert.equal(guard(mockReq({ 'sec-fetch-site': 'cross-site', host: '127.0.0.1:3080' }), crossSiteRes), false)
+  assert.equal(JSON.parse(crossSiteRes.body).code, 'custom_cross_site')
+})
+
 test('guard admits every loopback peer form Node reports', () => {
   const guard = ballastGuard()
   for (const address of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {

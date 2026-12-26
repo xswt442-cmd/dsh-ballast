@@ -20,6 +20,8 @@ function server() {
       return {
         ok: true,
         sessionId: 'session-a',
+        source: 'live',
+        projectionSource: 'live',
         title: 'Alpha',
         titleSource: 'title',
         measurement: {
@@ -32,6 +34,7 @@ function server() {
     if (url.includes('action=top')) {
       return {
         ok: true,
+        source: 'live',
         limit: 5,
         failedCount: 0,
         failures: [],
@@ -112,6 +115,26 @@ test('every read the panel makes goes to this plugin\'s own same-origin route', 
   }
   assert.ok(client.fetched.some((url) => url.includes('action=measure')), 'the panel never measured a session')
   assert.ok(client.fetched.some((url) => url.includes('action=top')), 'the panel never ran the cross-session scan')
+})
+
+test('live values carry the live source label in both panel views', async () => {
+  const client = bootClient({ server: server() })
+  const panel = () => client.renderSeat(OVERLAY_SLOT, 'ballast-panel')
+  const menu = client.renderSeat(OVERLAY_SLOT, 'utility-launcher', { renderSlot: client.renderSlot })
+  const [row] = allNodes(menu, (node) => node.type === 'button' && node.props['aria-pressed'] !== undefined)
+  row.props.onClick()
+  panel()
+  await settle()
+
+  const sourceTags = (tree) => allNodes(tree, byClass('dshbl-tag dshbl-source'))
+  assert.equal(sourceTags(panel()).length, 1)
+  assert.equal(textOf(sourceTags(panel())[0]), 'Live')
+
+  const [hostView] = allNodes(panel(), (node) => node.type === 'button' && node.props['aria-pressed'] !== undefined)
+  hostView.props.onClick()
+  await settle()
+  assert.equal(sourceTags(panel()).length, 1)
+  assert.equal(textOf(sourceTags(panel())[0]), 'Live')
 })
 
 // 作答进程的身份是快照的一部分，不是装饰：两个 DSH 宿主可以服务同一个数据
