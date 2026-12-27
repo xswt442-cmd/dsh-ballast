@@ -160,3 +160,77 @@ test('the panel header names the host process that answered', async () => {
   const [count] = allNodes(panel(), byClass('dshbl-count'))
   assert.equal(textOf(count), '1 sessions in this host process')
 })
+
+test('the panel renders compaction, retained/pruned tools, fork inheritance and reliable threshold', async () => {
+  const compactionServer = (url) => {
+    if (url.includes('action=measure')) {
+      return {
+        ok: true, sessionId: 'session-a', source: 'live', projectionSource: 'live',
+        title: 'Alpha', titleSource: 'title',
+        measurement: {
+          logRevision: 10, eventCount: 10, totalTokens: 600, surfaceTokens: 350, nodeCount: 3,
+          fork: {
+            inheritedEventCount: 5, ownEventCount: 5,
+            inheritedNodeCount: 1, inheritedTokens: 40, inheritedUnpricedCount: 0,
+            ownNodeCount: 2, ownTokens: 310, ownUnpricedCount: 0
+          },
+          compaction: {
+            checkpoints: [{
+              seq: 7, tokens: 250, compactionId: 'cmp-1', summarySeq: 6,
+              provider: 'deepseek', model: 'deepseek-chat',
+              shadowedTokens: 900, shadowedNodeCount: 2, omittedNodeCount: 1,
+              hasRecentMessages: true
+            }],
+            retainedToolResults: { checkpointSeq: 7, count: 1, tokens: 60, unpricedCount: 0 },
+            prunedToolResults: { count: 1, tokens: 40, unpricedCount: 0, shadowedTokens: 300 }
+          },
+          rows: [
+            {
+              seq: 7, type: 'user/message', tokens: 250, inherited: false,
+              checkpoint: { compactionId: 'cmp-1', hasRecentMessages: true },
+              pruned: null, retainedAfterCheckpoint: false,
+              preview: { kind: 'user/message', text: 'kept summary', checkpoint: true, recentMessages: true }
+            },
+            {
+              seq: 9, type: 'tool/result', tokens: 60, inherited: false,
+              checkpoint: null, pruned: null, retainedAfterCheckpoint: true,
+              preview: { kind: 'tool/result', text: '[bash] kept' }
+            },
+            {
+              seq: 4, type: 'tool/result', tokens: 40, inherited: true,
+              checkpoint: null, pruned: { shadowedTokens: 300, shadowedNodeCount: 1 },
+              retainedAfterCheckpoint: false,
+              preview: { kind: 'tool/result', text: '[bash] pruned' }
+            }
+          ]
+        },
+        projections: {
+          tokenUsage: { uncachedInputTokens: 100, outputTokens: 20, cacheReadTokens: 30, cacheWriteTokens: 0 },
+          contextPressure: { pressureTokens: 400, projectedTokens: 455, contextWindow: 128000 },
+          contextBreakdown: { systemTokens: 10, toolsTokens: 20, messageTokens: 30 },
+          compactionThreshold: { tokens: 95232, ratio: 0.9, headroomTokens: 32768 }
+        }
+      }
+    }
+    return server()(url)
+  }
+  const client = bootClient({ server: compactionServer })
+  const panel = () => client.renderSeat(OVERLAY_SLOT, 'ballast-panel')
+  const menu = client.renderSeat(OVERLAY_SLOT, 'utility-launcher', { renderSlot: client.renderSlot })
+  const [row] = allNodes(menu, (node) => node.type === 'button' && node.props['aria-pressed'] !== undefined)
+  row.props.onClick()
+  panel()
+  await settle()
+
+  const text = textOf(panel())
+  assert.match(text, /Fork inherited 5 events/)
+  assert.match(text, /Compaction checkpoint #7/)
+  assert.match(text, /Retained tool results 1 \/ 60 tokens/)
+  assert.match(text, /Pruned tool results 1/)
+  assert.match(text, /Compaction threshold 95,232/)
+  assert.match(text, /Last request 400 · next projected 455 \/ 128,000/)
+  assert.match(text, /kept summary/)
+  for (const label of ['checkpoint', 'recent', 'pruned', 'retained', 'inherited']) {
+    assert.ok(textOf(panel()).includes(label), `missing ${label} tag`)
+  }
+})

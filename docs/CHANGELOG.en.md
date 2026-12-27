@@ -3,6 +3,25 @@
 Release notes are generated from the matching version section; newest first.
 For Chinese, see [CHANGELOG.md](CHANGELOG.md).
 
+## 0.7.0 - 2026-12-27
+
+### Added
+
+- Show compaction checkpoints and summaries in the current session, mark checkpoints that include recent messages or tool-call excerpts, and list the folded node and token counts.
+- Show tool results retained after the latest checkpoint and tool results pruned by `compaction/prune`, including the pre-prune token count.
+- Show inherited and own event, surface-node, and token counts separately for fork sessions.
+- Show the latest provider request and projected next-request pressure together, along with the available automatic compaction threshold and remaining amount.
+
+### Changed
+
+- Raise the minimum supported DSH version to `0.4.0-rc.1` and migrate authentication-service injection to `connection:authentication`.
+- Show the automatic compaction threshold only when the host `compaction` service supplies a resolved configuration, current route window, and matching policy, without applying built-in defaults.
+
+### Maintenance
+
+- The compatibility matrix verifies only `0.4.0-rc.1`, with one real host run on Windows and one on Linux.
+- Raise `dsh-mini-utility-dock` to `0.9.0` and re-sync all shared fragments.
+
 ## 0.6.0 - 2026-12-27
 
 ### Changed

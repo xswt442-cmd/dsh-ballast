@@ -74,6 +74,92 @@ function storedLog() {
   ]
 }
 
+function compactionLog() {
+  const toolResult = (id, callId, text) => ({
+    turn: 1, step: 1,
+    message: {
+      id, role: 'tool', toolCallId: callId, source: { kind: 'tool', callId },
+      content: [{ type: 'tool-result', toolCallId: callId, content: [{ type: 'text', text }] }]
+    }
+  })
+  return [
+    { seq: 0, type: 'step/start', time: 1767225600000, data: { turn: 1, step: 1 } },
+    {
+      seq: 1, type: 'user/message', time: 1767225600100, surfaceOp: 'append',
+      data: { id: 'm1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '旧问题' }] }
+    },
+    {
+      seq: 2, type: 'assistant/message', time: 1767225600200, surfaceOp: 'append',
+      data: {
+        turn: 1, step: 1, stream: [],
+        message: {
+          id: 'a1', role: 'assistant',
+          source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+          content: [{ type: 'text', text: '旧回答' }]
+        }
+      }
+    },
+    {
+      seq: 3, type: 'tool/result', time: 1767225600300, surfaceOp: 'append',
+      data: toolResult('t1', 'c1', '原始工具结果'.repeat(100))
+    },
+    {
+      seq: 4, type: 'compaction/prune', time: 1767225600400,
+      data: { shadowedRange: { start: 3, end: 3 }, shadowedSeqs: [3], shadowedTokenCount: 300 }
+    },
+    {
+      seq: 5, type: 'tool/result', time: 1767225600500,
+      surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 },
+      sourceEventSeqs: [3],
+      data: toolResult('t1', 'c1', '裁剪后')
+    },
+    {
+      seq: 6, type: 'compaction/start', time: 1767225600600,
+      data: { compactionId: 'cmp-1', turn: null }
+    },
+    {
+      seq: 7, type: 'compaction/summary', time: 1767225600700,
+      data: {
+        compactionId: 'cmp-1',
+        summary: [{ type: 'text', text: '保留的摘要' }],
+        rawOutput: [{ type: 'text', text: '保留的摘要' }],
+        llmStreamCall: true,
+        shadowedRange: { start: 1, end: 2 },
+        shadowedSeqs: [1, 2],
+        omittedSeqs: [1],
+        toolResultLimits: { thresholdChars: 2048, headChars: 1536, tailChars: 448 },
+        shadowedTokenCount: 900,
+        provider: 'deepseek',
+        model: 'deepseek-chat',
+        maxTokens: 16384,
+        usage: { inputTokens: 100, outputTokens: 20 }
+      }
+    },
+    {
+      seq: 8, type: 'user/message', time: 1767225600800,
+      surfaceOp: { op: 'replace', startSeq: 1, endSeq: 2 },
+      sourceEventSeqs: [1, 2, 6, 7],
+      data: {
+        id: 'cp1', role: 'user',
+        source: { kind: 'compact-checkpoint', compactionId: 'cmp-1' },
+        content: [
+          { type: 'text', text: 'checkpoint preamble <compacted-summary>' },
+          { type: 'text', text: '保留的摘要' },
+          { type: 'text', text: '</compacted-summary>\n<recent-messages>user: 旧问题</recent-messages>' }
+        ]
+      }
+    },
+    {
+      seq: 9, type: 'compaction/end', time: 1767225600900,
+      data: { compactionId: 'cmp-1', turn: null }
+    },
+    {
+      seq: 10, type: 'tool/result', time: 1767225601000, surfaceOp: 'append',
+      data: toolResult('t2', 'c2', '压缩后保留的工具结果')
+    }
+  ]
+}
+
 function snapshotOf(id = HEADER.id, events = storedLog(), inheritedEventCount = 0) {
   return { session: headerFor(id), inheritedEventCount, events }
 }
@@ -87,14 +173,11 @@ function snapshotOf(id = HEADER.id, events = storedLog(), inheritedEventCount = 
 function realPricingMeter() {
   return {
     measure(session) {
-      const nodes = []
-      for (let seq = 0; seq < session.seq; seq += 1) {
+      const nodes = session.surface.nodes.map((seq) => {
         const event = session.eventAt(seq)
-        if (event === undefined) continue
-        if (event.surfaceOp !== 'append') continue
         const tokens = Math.max(1, JSON.stringify(event.data).length)
-        nodes.push({ seq, tokens, heuristicTokens: tokens })
-      }
+        return { seq, tokens, heuristicTokens: tokens }
+      })
       const surfaceTokens = nodes.reduce((sum, node) => sum + node.tokens, 0)
       return {
         logRevision: session.seq,
@@ -268,6 +351,31 @@ test('a fork inherits the same accounting basis as a live fork', async () => {
   assert.equal(result.failedCount, 0, result.failures[0] && result.failures[0].error)
   // 分叉的 surface 仍然是它自己继承的那几行，计量为完整日志定价。
   assert.ok(result.sessions[0].measurement.surfaceTokens > 0)
+  assert.equal(result.sessions[0].measurement.fork.inheritedEventCount, 4)
+  assert.equal(result.sessions[0].measurement.fork.ownEventCount, 0)
+  assert.ok(result.sessions[0].measurement.fork.inheritedNodeCount > 0)
+  assert.ok(result.sessions[0].measurement.fork.inheritedTokens > 0)
+})
+
+test('a real restored DSH 0.4 compaction log yields checkpoint, summary, retained and pruned tools', async () => {
+  const bridge = bridgeFor(storedHost({
+    readSession: async () => ({
+      session: headerFor('stored-1'),
+      inheritedEventCount: 0,
+      events: compactionLog()
+    })
+  }))
+  const result = await bridge.coldMeasure(['stored-1'])
+  assert.equal(result.ok, true)
+  assert.equal(result.failedCount, 0, result.failures[0] && result.failures[0].error)
+  const { measurement } = result.sessions[0]
+  const checkpoint = measurement.rows.find((row) => row.seq === 8)
+  assert.equal(checkpoint.checkpoint.compactionId, 'cmp-1')
+  assert.equal(checkpoint.checkpoint.shadowedTokens, 900)
+  assert.equal(checkpoint.preview.text, '保留的摘要')
+  assert.equal(measurement.compaction.retainedToolResults.count, 2)
+  assert.equal(measurement.compaction.prunedToolResults.count, 1)
+  assert.equal(measurement.compaction.prunedToolResults.shadowedTokens, 300)
 })
 
 // ---- 损坏日志 ------------------------------------------------------------

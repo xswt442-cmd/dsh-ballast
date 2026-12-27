@@ -5,6 +5,7 @@ import {
   shapeMeasurement,
   createMeterBridge,
   readProjectionOverview,
+  compactionThresholdOf,
   resolveSessionTitle,
   summarizeTypes,
   workspaceBasename
@@ -472,6 +473,259 @@ test('a compaction replace is distinguishable from an append', () => {
     { events: [{ type: 'user/message', seq: 0, time: 1, surfaceOp: { op: 'replace', start: 0, end: 4 }, data: { content: [] } }] }
   )
   assert.equal(out.rows[0].surfaceOp, 'replace')
+})
+
+// ---- 压缩检查点与 fork ------------------------------------------------
+const COMPACTION_EVENTS = [
+  {
+    seq: 0, type: 'user/message', time: 1, surfaceOp: 'append',
+    data: { id: 'u1', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '旧问题' }] }
+  },
+  {
+    seq: 1, type: 'assistant/message', time: 2, surfaceOp: 'append',
+    data: {
+      turn: 1, step: 1, stream: [],
+      message: {
+        id: 'a1', role: 'assistant',
+        source: { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' },
+        content: [{ type: 'text', text: '旧回答' }]
+      }
+    }
+  },
+  {
+    seq: 2, type: 'tool/result', time: 3, surfaceOp: 'append',
+    data: {
+      turn: 1, step: 1,
+      message: {
+        id: 't1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' },
+        content: [{ type: 'tool-result', toolCallId: 'c1', content: [{ type: 'text', text: '原始工具结果' }] }]
+      }
+    }
+  },
+  {
+    seq: 3, type: 'compaction/prune', time: 4,
+    data: { shadowedRange: { start: 2, end: 2 }, shadowedSeqs: [2], shadowedTokenCount: 300 }
+  },
+  {
+    seq: 4, type: 'tool/result', time: 5, surfaceOp: { op: 'replace', startSeq: 2, endSeq: 2 },
+    sourceEventSeqs: [2],
+    data: {
+      turn: 1, step: 1,
+      message: {
+        id: 't1', role: 'tool', toolCallId: 'c1', source: { kind: 'tool', callId: 'c1' },
+        content: [{ type: 'tool-result', toolCallId: 'c1', content: [{ type: 'text', text: '裁剪后' }] }]
+      }
+    }
+  },
+  {
+    seq: 5, type: 'compaction/start', time: 6,
+    data: { compactionId: 'cmp-1', turn: null }
+  },
+  {
+    seq: 6, type: 'compaction/summary', time: 7,
+    data: {
+      compactionId: 'cmp-1',
+      summary: [{ type: 'text', text: '保留的摘要' }],
+      rawOutput: [{ type: 'text', text: '保留的摘要' }],
+      llmStreamCall: true,
+      shadowedRange: { start: 0, end: 1 },
+      shadowedSeqs: [0, 1],
+      omittedSeqs: [0],
+      toolResultLimits: { thresholdChars: 2048, headChars: 1536, tailChars: 448 },
+      shadowedTokenCount: 900,
+      provider: 'deepseek',
+      model: 'deepseek-chat',
+      maxTokens: 16384,
+      usage: { inputTokens: 100, outputTokens: 20 }
+    }
+  },
+  {
+    seq: 7, type: 'user/message', time: 8, surfaceOp: { op: 'replace', startSeq: 0, endSeq: 1 },
+    sourceEventSeqs: [0, 1, 5, 6],
+    data: {
+      id: 'cp1', role: 'user',
+      source: { kind: 'compact-checkpoint', compactionId: 'cmp-1' },
+      content: [
+        { type: 'text', text: 'checkpoint preamble <compacted-summary>' },
+        { type: 'text', text: '保留的摘要' },
+        { type: 'text', text: '</compacted-summary>\n<recent-messages>user: 旧问题</recent-messages>' }
+      ]
+    }
+  },
+  {
+    seq: 8, type: 'compaction/end', time: 9,
+    data: { compactionId: 'cmp-1', turn: null }
+  },
+  {
+    seq: 9, type: 'tool/result', time: 10, surfaceOp: 'append',
+    data: {
+      turn: 2, step: 1,
+      message: {
+        id: 't2', role: 'tool', toolCallId: 'c2', source: { kind: 'tool', callId: 'c2' },
+        content: [{ type: 'tool-result', toolCallId: 'c2', content: [{ type: 'text', text: '压缩后保留的工具结果' }] }]
+      }
+    }
+  }
+]
+
+test('shapeMeasurement exposes compaction checkpoints, summaries, retained and pruned tool results', () => {
+  const out = shapeMeasurement({
+    ...measurement,
+    nodes: [
+      { seq: 7, tokens: 250, heuristicTokens: 250 },
+      { seq: 4, tokens: 40, heuristicTokens: 40 },
+      { seq: 9, tokens: 60, heuristicTokens: 60 }
+    ]
+  }, {
+    id: 'compacted-fork', header: {}, seq: 10, inheritedEventCount: 5
+  }, { events: COMPACTION_EVENTS })
+
+  const checkpointRow = out.rows.find((row) => row.seq === 7)
+  const prunedRow = out.rows.find((row) => row.seq === 4)
+  const retainedRow = out.rows.find((row) => row.seq === 9)
+  assert.equal(checkpointRow.checkpoint.compactionId, 'cmp-1')
+  assert.equal(checkpointRow.checkpoint.summarySeq, 6)
+  assert.equal(checkpointRow.checkpoint.shadowedTokens, 900)
+  assert.equal(checkpointRow.checkpoint.shadowedNodeCount, 2)
+  assert.equal(checkpointRow.checkpoint.omittedNodeCount, 1)
+  assert.equal(checkpointRow.checkpoint.hasRecentMessages, true)
+  assert.deepEqual(checkpointRow.checkpoint.usage, { inputTokens: 100, outputTokens: 20 })
+  assert.deepEqual(checkpointRow.checkpoint.toolResultLimits, { thresholdChars: 2048, headChars: 1536, tailChars: 448 })
+  assert.equal(checkpointRow.preview.text, '保留的摘要')
+  assert.equal(prunedRow.pruned.shadowedTokens, 300)
+  assert.equal(prunedRow.pruned.shadowedNodeCount, 1)
+  assert.equal(retainedRow.retainedAfterCheckpoint, true)
+  assert.equal(out.compaction.checkpoints[0].tokens, 250)
+  assert.deepEqual(out.compaction.retainedToolResults, {
+    checkpointSeq: 7, count: 2, tokens: 100, unpricedCount: 0
+  })
+  assert.deepEqual(out.compaction.prunedToolResults, {
+    count: 1, tokens: 40, unpricedCount: 0, shadowedTokens: 300
+  })
+})
+
+test('shapeMeasurement attributes fork-inherited events and surface tokens separately', () => {
+  const out = shapeMeasurement({
+    ...measurement,
+    nodes: [
+      { seq: 7, tokens: 250, heuristicTokens: 250 },
+      { seq: 4, tokens: 40, heuristicTokens: 40 },
+      { seq: 9, tokens: 60, heuristicTokens: 60 }
+    ]
+  }, {
+    id: 'compacted-fork', header: {}, seq: 10, inheritedEventCount: 5
+  }, { events: COMPACTION_EVENTS })
+
+  assert.equal(out.rows.find((row) => row.seq === 4).inherited, true)
+  assert.equal(out.rows.find((row) => row.seq === 7).inherited, false)
+  assert.deepEqual(out.fork, {
+    inheritedEventCount: 5,
+    ownEventCount: 5,
+    inheritedNodeCount: 1,
+    inheritedTokens: 40,
+    inheritedUnpricedCount: 0,
+    ownNodeCount: 2,
+    ownTokens: 310,
+    ownUnpricedCount: 0
+  })
+})
+
+// ---- 自动压缩阈值 ------------------------------------------------------
+function basicCompaction(config = {}) {
+  return {
+    compactIfNeeded() {},
+    compactNow() {},
+    config: {
+      auto: true,
+      thresholdRatio: 0.9,
+      headroomTokens: 32768,
+      modelPolicies: [],
+      ...config
+    }
+  }
+}
+
+test('the compaction threshold is computed from the host resolved config and context window', () => {
+  assert.deepEqual(
+    compactionThresholdOf(basicCompaction(), { contextWindow: 128000 }, []),
+    { tokens: 95232, ratio: 0.9, headroomTokens: 32768 }
+  )
+  assert.deepEqual(
+    compactionThresholdOf(basicCompaction(), { contextWindow: 1000000 }, []),
+    { tokens: 900000, ratio: 0.9, headroomTokens: 32768 }
+  )
+})
+
+test('a model policy only applies to the exact request/context route', () => {
+  const compaction = basicCompaction({
+    modelPolicies: [{
+      provider: 'deepseek', model: 'deepseek-chat',
+      thresholdRatio: 0.5, headroomTokens: 2000
+    }]
+  })
+  const events = [{
+    type: 'request/context', data: { provider: 'deepseek', model: 'deepseek-chat', contextWindow: 128000 }
+  }]
+  assert.deepEqual(
+    compactionThresholdOf(compaction, { contextWindow: 128000 }, events),
+    { tokens: 64000, ratio: 0.5, headroomTokens: 2000 }
+  )
+  assert.deepEqual(
+    compactionThresholdOf(compaction, { contextWindow: 128000 }, [{
+      type: 'request/context', data: { provider: 'deepseek', model: 'deepseek-reasoner', contextWindow: 128000 }
+    }]),
+    { tokens: 95232, ratio: 0.9, headroomTokens: 32768 }
+  )
+})
+
+test('the threshold stays absent when the host config or route is not reliable', () => {
+  assert.equal(compactionThresholdOf(null, { contextWindow: 128000 }, []), null)
+  assert.equal(compactionThresholdOf({ compactIfNeeded() {} }, { contextWindow: 128000 }, []), null)
+  assert.equal(compactionThresholdOf(basicCompaction({ auto: false }), { contextWindow: 128000 }, []), null)
+  assert.equal(compactionThresholdOf(basicCompaction({ thresholdRatio: 1.2 }), { contextWindow: 128000 }, []), null)
+  assert.equal(compactionThresholdOf(basicCompaction({ headroomTokens: 128000 }), { contextWindow: 128000 }, []), null)
+  assert.equal(compactionThresholdOf(basicCompaction(), {}, []), null)
+  assert.equal(compactionThresholdOf(
+    basicCompaction({ modelPolicies: [{ provider: 'deepseek', model: 'deepseek-chat' }] }),
+    { contextWindow: 128000 },
+    []
+  ), null)
+})
+
+test('readProjectionOverview adds the reliable threshold next to the pressure projection', () => {
+  const registry = {
+    getProjections: () => ({
+      values: {
+        contextPressure: { pressureTokens: 400, projectedTokens: 455, contextWindow: 128000 }
+      }
+    })
+  }
+  const overview = readProjectionOverview(registry, liveSession, { compaction: basicCompaction(), events: [] })
+  assert.deepEqual(overview.compactionThreshold, { tokens: 95232, ratio: 0.9, headroomTokens: 32768 })
+  assert.deepEqual(
+    readProjectionOverview(registry, liveSession, { compaction: basicCompaction({ auto: false }), events: [] }),
+    { tokenUsage: null, contextPressure: { pressureTokens: 400, projectedTokens: 455, contextWindow: 128000 }, contextBreakdown: null }
+  )
+})
+
+test('the bridge injects the compaction service and exposes its threshold in measure()', async () => {
+  const ctx = makeFenceCtx({
+    ...fenceServices,
+    compaction: basicCompaction(),
+    sessionProjections: {
+      getProjections: () => ({
+        values: {
+          contextPressure: { pressureTokens: 400, projectedTokens: 455, contextWindow: 128000 }
+        }
+      }),
+      getProjectionsFromCache: () => undefined
+    }
+  })
+  const result = await createMeterBridge(ctx).measure('session-1')
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.projections.compactionThreshold, {
+    tokens: 95232, ratio: 0.9, headroomTokens: 32768
+  })
 })
 
 // ---- 标题 --------------------------------------------------------------

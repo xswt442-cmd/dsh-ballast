@@ -34,7 +34,9 @@ const REFRESH_SRC = region(PANEL_SRC, 'const refresh =', 'React.useEffect(')
 const HELPERS = ['fmt', 'fmtSigned', 'typeLabel', 'rowText', 'textHint',
   'timeLabel', 'baselineLabel', 'shadowBadge', 'sourceBadge',
   'barWidth', 'sharePct', 'shareLabel', 'unpricedNote', 'snapshotAge',
-  'releaseLoading', 'factSummary', 'sizeLabel', 'coldPressure']
+  'releaseLoading', 'factSummary', 'sizeLabel', 'pressureSummary', 'thresholdSummary',
+  'tokenSumLabel', 'forkSummary', 'forkCompact', 'compactionSummary', 'retainedToolSummary',
+  'prunedToolSummary', 'usageSummary', 'coldPressure']
 
 // 让文案断言与运行环境无关。Node 24 暴露 navigator.language，所以这里固定
 // 求值出的浏览器语言回退，否则断言结果随运行器的语言变化。
@@ -71,6 +73,7 @@ test('row types fall back to the raw type, then to a marker', () => {
   assert.equal(view.typeLabel({ type: 'user/message' }), '用户')
   assert.equal(view.typeLabel({ type: 'assistant/message' }), '助手')
   assert.equal(view.typeLabel({ type: 'tool/result' }), '工具')
+  assert.equal(view.typeLabel({ type: 'user/message', checkpoint: { compactionId: 'cmp' } }), '检查点')
   assert.equal(view.typeLabel({ type: 'future/kind' }), 'future/kind')
   assert.equal(view.typeLabel({}), '?')
 })
@@ -178,6 +181,51 @@ test('snapshot age is reported only when both clocks are readable', () => {
   }
 })
 
+test('pressure shows the provider reading and the next-request projection separately', () => {
+  assert.equal(view.pressureSummary({
+    pressureTokens: 400, projectedTokens: 455, contextWindow: 128000
+  }), '上次请求 400 · 下次预计 455 / 128,000（0.4%）')
+  assert.equal(view.pressureSummary({
+    pressureTokens: 400, contextWindow: 128000
+  }), '最近请求 400 / 128,000（0.3%）')
+  assert.equal(view.pressureSummary({ projectedTokens: 455 }), '最近请求 455')
+  assert.equal(view.pressureSummary({}), null)
+})
+
+test('the threshold line is shown only from the host-provided threshold', () => {
+  assert.equal(view.thresholdSummary(null, { projectedTokens: 455 }), null)
+  assert.equal(view.thresholdSummary({ tokens: 95232 }, { projectedTokens: 455 }),
+    '压缩阈值 95,232 · 剩余 94,777（当前 0.5%）')
+  assert.equal(view.thresholdSummary({ tokens: 95232 }, { projectedTokens: 96000 }),
+    '压缩阈值 95,232 · 已超过 768')
+  assert.equal(view.thresholdSummary({ tokens: 95232 }, null), '压缩阈值 95,232')
+})
+
+test('fork, compaction, retained and pruned summaries keep absent values honest', () => {
+  assert.equal(view.forkSummary(null), null)
+  assert.equal(view.forkSummary({ inheritedEventCount: 0 }), null)
+  assert.match(view.forkSummary({
+    inheritedEventCount: 5, ownEventCount: 5,
+    inheritedNodeCount: 1, inheritedTokens: 40, inheritedUnpricedCount: 0,
+    ownNodeCount: 2, ownTokens: 310, ownUnpricedCount: 0
+  }), /Fork 继承 5 条事件.*surface 1 条 \/ 40 tokens.*自有 5 条事件/)
+  assert.equal(view.forkCompact({
+    inheritedEventCount: 5, inheritedNodeCount: 1, inheritedTokens: 40, inheritedUnpricedCount: 0
+  }), 'Fork 继承 5 条事件 · surface 1 条 / 40 tokens')
+  assert.equal(view.tokenSumLabel(40, 2), '40（另有 2 条未计价）')
+  assert.equal(view.compactionSummary({ checkpoints: [{
+    seq: 7, tokens: 250, shadowedTokens: 900, shadowedNodeCount: 2,
+    omittedNodeCount: 1, provider: 'deepseek', model: 'deepseek-chat'
+  }] }), '压缩检查点 #7 · 折叠 2 条 / 900 tokens · 摘要 250 tokens · deepseek/deepseek-chat · 摘要省略 1 条')
+  assert.equal(view.compactionSummary({ checkpoints: [{ seq: 7, tokens: 250 }] }), '压缩检查点 #7')
+  assert.equal(view.retainedToolSummary({
+    retainedToolResults: { count: 1, tokens: 60, unpricedCount: 0 }
+  }), '保留工具结果 1 条 / 60 tokens')
+  assert.equal(view.prunedToolSummary({
+    prunedToolResults: { count: 1, tokens: 40, unpricedCount: 0, shadowedTokens: 300 }
+  }), '工具结果裁剪 1 条 · 替换 40 tokens（原 300 tokens）')
+})
+
 test('a session fact line names only what the host measured', () => {
   // 没有缓存：悬停席位只提供动作，不显示任何数字，因为破折号或 0 会读成
   // 插件从未做过的计量。
@@ -221,7 +269,13 @@ test('the panel calls every helper instead of formatting inline', () => {
     'sourceTag(state.source)',
     'sourceTag(host.source)',
     'sourceTag(pressureSource)',
-    'sourceTag(measured.source)'
+    'sourceTag(measured.source)',
+    'thresholdSummary(projection.compactionThreshold, projection.contextPressure)',
+    'forkSummary(measurement.fork)',
+    'forkCompact(measured.fork)',
+    'compactionSummary(measurement.compaction)',
+    'retainedToolSummary(measurement.compaction)',
+    'prunedToolSummary(measurement.compaction)'
   ]
   for (const call of calls) {
     assert.ok(PANEL_SRC.includes(call), `panel does not call ${call}`)
@@ -244,7 +298,8 @@ test('the panel calls every helper instead of formatting inline', () => {
 test('the panel surfaces every row field the meter emits', () => {
   // 对照面板主体固定：只活在死代码或注释里的字段不能通过。
   for (const field of ['row.priceDelta', 'row.routePriced', 'row.surfaceOp',
-    'row.preview', 'row.tokens', 'row.seq', 'row.time', 's.title']) {
+    'row.preview', 'row.tokens', 'row.seq', 'row.time', 'row.checkpoint',
+    'row.pruned', 'row.retainedAfterCheckpoint', 'row.inherited', 's.title']) {
     assert.ok(PANEL_SRC.includes(field), `panel never reads ${field}`)
   }
 })
@@ -291,13 +346,19 @@ test('coldPressure is silent without a pressure projection', () => {
   // 使用同一条，措辞也相同。
   assert.equal(view.coldPressure({
     projections: { contextPressure: { pressureTokens: 400, projectedTokens: 455, contextWindow: 128000 } }
-  }), '下次请求 455 / 128,000（0.4%）')
+  }), '上次请求 400 · 下次预计 455 / 128,000（0.4%）')
+  assert.equal(view.coldPressure({
+    projections: {
+      contextPressure: { pressureTokens: 400, projectedTokens: 455, contextWindow: 128000 },
+      compactionThreshold: { tokens: 95232 }
+    }
+  }), '上次请求 400 · 下次预计 455 / 128,000（0.4%） · 压缩阈值 95,232 · 剩余 94,777（当前 0.5%）')
 })
 
 test('coldPressure falls back to the anchored reading when the projection has no estimate', () => {
   assert.equal(view.coldPressure({
     projections: { contextPressure: { pressureTokens: 400, contextWindow: 128000 } }
-  }), '下次请求 400 / 128,000（0.3%）')
+  }), '最近请求 400 / 128,000（0.3%）')
 })
 
 test('every read owns its network failure instead of raising it into the page', () => {

@@ -187,7 +187,7 @@ test('a Connection that returns no rejection admits the request and the route an
   assert.equal(res.body.ok, true)
   assert.equal(calls, 1)
   assert.ok(host.injected.includes('connection'))
-  assert.ok(host.injected.includes('connection.authentication'))
+  assert.ok(host.injected.includes('connection:authentication'))
 })
 
 test('a Connection rejection that is not 401 reads as forbidden', async (t) => {
@@ -378,12 +378,38 @@ test('a priced surface yields heaviest-first rows with a real delta per row', as
   assert.deepEqual(m.rows.map((row) => row.priceDelta), [31, -15, 0])
   for (const row of m.rows) {
     assert.equal(row.priceDelta, row.tokens - row.heuristicTokens)
-    for (const field of ['seq', 'tokens', 'heuristicTokens', 'priceDelta', 'routePriced', 'type', 'time', 'surfaceOp', 'preview']) {
+    for (const field of ['seq', 'tokens', 'heuristicTokens', 'priceDelta', 'routePriced', 'type', 'time',
+      'surfaceOp', 'preview', 'inherited', 'checkpoint', 'pruned', 'retainedAfterCheckpoint']) {
       assert.ok(field in row, `row ${row.seq} is missing ${field}`)
     }
   }
   assert.equal(m.rows[0].type, 'tool/result')
   assert.equal(typeof m.rows[0].preview.text, 'string')
+})
+
+test('measure includes the compaction threshold only when the host service exposes a resolved policy', async (t) => {
+  const host = await mount(SURFACE.nodes, {
+    extra: {
+      compaction: {
+        compactIfNeeded() {},
+        compactNow() {},
+        config: { auto: true, thresholdRatio: 0.9, headroomTokens: 32768, modelPolicies: [] }
+      },
+      sessionProjections: {
+        getProjections: () => ({
+          values: { contextPressure: { pressureTokens: 400, projectedTokens: 455, contextWindow: 128000 } }
+        }),
+        getProjectionsFromCache: () => undefined
+      }
+    }
+  })
+  t.after(() => host.dispose())
+
+  const res = await send(host.url('?action=measure&sessionId=sess-http-1'))
+  assert.equal(res.status, 200)
+  assert.deepEqual(res.body.projections.compactionThreshold, {
+    tokens: 95232, ratio: 0.9, headroomTokens: 32768
+  })
 })
 
 test('a host without the shadow price answers nulls over HTTP, never delta === tokens', async (t) => {

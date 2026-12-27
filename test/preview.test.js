@@ -107,6 +107,30 @@ test('plugin-injected user messages are distinguishable from human prompts', () 
   assert.equal(human.injected, undefined)
 })
 
+test('a compaction checkpoint previews its summary instead of the framing preamble', () => {
+  const checkpoint = userEvent([
+    text('This is an automatically generated checkpoint. <compacted-summary>'),
+    text('保留了关键决策与下一步。'),
+    text('</compacted-summary>\n\n<recent-messages>\nuser: 继续\n</recent-messages>')
+  ], { kind: 'compact-checkpoint', compactionId: 'cmp-1' })
+  const preview = extractPreview(checkpoint, new Map())
+  assert.equal(preview.text, '保留了关键决策与下一步。')
+  assert.equal(preview.checkpoint, true)
+  assert.equal(preview.recentMessages, true)
+  assert.equal(preview.injected, undefined, 'a checkpoint is host compaction context, not a plugin injection')
+})
+
+test('a checkpoint with recent messages before the summary still previews only the summary', () => {
+  const checkpoint = userEvent([
+    text('<recent-messages>user: 旧消息</recent-messages> <compacted-summary>'),
+    text('摘要正文'),
+    text('</compacted-summary>')
+  ], { kind: 'compact-checkpoint', compactionId: 'cmp-2' })
+  const preview = extractPreview(checkpoint, new Map())
+  assert.equal(preview.text, '摘要正文')
+  assert.equal(preview.recentMessages, true)
+})
+
 test('an interrupted assistant message is flagged', () => {
   const preview = extractPreview(assistantEvent([text('写到一半')], { interrupted: true }), new Map())
   assert.equal(preview.interrupted, true)

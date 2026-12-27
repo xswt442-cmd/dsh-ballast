@@ -128,7 +128,7 @@ test('stored values are labelled as cached before measurement and remeasured aft
   })
   const panel = await openHostView(client)
   const cached = textOf(storedRows(panel())[0])
-  assert.match(cached, /Next request 120 \/ 1,000 \(12\.0%\)/)
+  assert.match(cached, /Latest request 120 \/ 1,000 \(12\.0%\)/)
   assert.match(cached, /Cache/)
 
   measureButtons(panel())[0].props.onClick()
@@ -137,7 +137,7 @@ test('stored values are labelled as cached before measurement and remeasured aft
   const remeasured = textOf(storedRows(panel())[0])
   assert.match(remeasured, /surface 4,321 · 7 items/)
   assert.match(remeasured, /Remeasured/)
-  assert.match(remeasured, /Next request 240 \/ 1,000 \(24\.0%\)/)
+  assert.match(remeasured, /Latest request 240 \/ 1,000 \(24\.0%\)/)
   assert.doesNotMatch(remeasured, /Cache/)
 })
 
